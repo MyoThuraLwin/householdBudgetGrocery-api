@@ -21,7 +21,15 @@ import {
   date,
   revision,
 } from "./validation.js";
-import { D, qty, money, sum, today, stock } from "./domain.js";
+import {
+  D,
+  qty,
+  money,
+  sum,
+  today,
+  stock,
+  compatibleCategoryAndUnit,
+} from "./domain.js";
 import { save, record, replace } from "./records.js";
 
 export async function inventory(tx: any = db) {
@@ -71,14 +79,10 @@ export async function validateProduct(
     }),
     "Product",
   );
-  const { units } = await import("./domain.js");
   assert(
-    p.category.toLowerCase() === category.toLowerCase() &&
-      p.listings.some(
-        (l: any) =>
-          units[l.unit as keyof typeof units]?.family ===
-          units[unit as keyof typeof units]?.family,
-      ),
+    p.listings.some((l: any) =>
+      compatibleCategoryAndUnit(category, unit, p.category, l.unit),
+    ),
     "Product mapping must have a compatible category and unit.",
   );
 }

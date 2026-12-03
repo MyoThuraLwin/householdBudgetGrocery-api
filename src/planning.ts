@@ -17,6 +17,27 @@ import { candidatesFor, catalogue } from "./catalogue.js";
 import { D, money, optimise, today } from "./domain.js";
 import { save, record, replace, unpack } from "./records.js";
 
+const planKey = (p: any) => JSON.stringify([p.listId, p.budgetId]);
+async function planSnapshots(tx: any = db) {
+  const rows = await tx.savedRecord.findMany({
+    where: { kind: "plan" },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+  });
+  return rows.map(unpack);
+}
+function latestSnapshot(plans: any[], p: any) {
+  return plans.find(
+    (candidate) => planKey(candidate) === planKey(p) && !candidate.supersededBy,
+  );
+}
+async function assertLatestPlan(p: any, tx: any) {
+  assert(
+    !p.supersededBy && latestSnapshot(await planSnapshots(tx), p)?.id === p.id,
+    "A newer calculation exists for this shopping list and budget. Refresh and review the latest plan.",
+    409,
+  );
+}
+
 export async function catalogueFingerprint(tx: any = db) {
   const c = await catalogue(tx);
   const rules = await tx.fulfilmentRule.findMany({ orderBy: { id: "asc" } });
@@ -134,8 +155,13 @@ export function planningRoutes(app: Express) {
     allowStale: z.boolean().default(false),
     allowUnknown: z.boolean().default(false),
   });
-  const run = async (b: any) =>
+  const run = async (b: any, previousId?: string) =>
     transaction(async (tx) => {
+      if (previousId)
+        await assertLatestPlan(await record(previousId, "plan", tx), tx);
+      const previousPlans = (await planSnapshots(tx)).filter(
+        (p: any) => planKey(p) === planKey(b) && !p.supersededBy,
+      );
       const l = await getList(b.listId, tx);
       const budget = await summary(b.budgetId, tx);
       const h = await household(tx);
@@ -180,7 +206,7 @@ export function planningRoutes(app: Express) {
         h.singleStore ? 1 : Math.min(b.maxStores, h.maxStores),
         b.chosenStoreId,
       );
-      return save(
+      const saved = await save(
         "plan",
         {
           ...result,
@@ -200,6 +226,19 @@ export function planningRoutes(app: Express) {
         },
         tx,
       );
+      for (const previous of previousPlans) {
+        await replace(
+          previous.id,
+          {
+            ...previous,
+            previousState: previous.state,
+            state: "superseded",
+            supersededBy: saved.id,
+          },
+          tx,
+        );
+      }
+      return saved;
     });
   e(
     "post",
@@ -224,11 +263,14 @@ export function planningRoutes(app: Express) {
       const p = await record(req.params.id, "plan");
       const l = await getList(p.listId);
       const b = await summary(p.budgetId);
-      return run({
-        ...p.request,
-        listRevision: l.revision,
-        budgetRevision: b.revision,
-      });
+      return run(
+        {
+          ...p.request,
+          listRevision: l.revision,
+          budgetRevision: b.revision,
+        },
+        p.id,
+      );
     },
   );
   e(
@@ -237,20 +279,26 @@ export function planningRoutes(app: Express) {
     "Saved plans with live review status",
     undefined,
     async (req) => {
-      const rs = await db.savedRecord.findMany({
-        where: { kind: "plan" },
-        ...paging(req),
-        orderBy: { createdAt: "desc" },
-      });
+      const plans = await planSnapshots();
+      const { skip, take } = paging(req);
       const results = [];
-      for (const r of rs) {
-        const p = unpack(r);
+      for (const p of plans.slice(skip, skip + take)) {
+        const latest = latestSnapshot(plans, p);
+        const supersededBy =
+          p.supersededBy ?? (latest?.id !== p.id ? latest?.id : undefined);
         const purchase = await db.purchase.findUnique({
           where: { sourcePlanId: p.id },
         });
         results.push({
           ...p,
-          needsReview: !(await reviewCurrent(p)),
+          ...(supersededBy
+            ? {
+                state: "superseded",
+                previousState: p.previousState ?? p.state,
+                supersededBy,
+              }
+            : {}),
+          needsReview: !!supersededBy || !(await reviewCurrent(p)),
           purchaseId: purchase?.id,
           purchaseState: purchase?.state,
         });
@@ -265,7 +313,20 @@ export function planningRoutes(app: Express) {
     undefined,
     async (req) => {
       const p = await record(req.params.id, "plan");
-      return { ...p, needsReview: !(await reviewCurrent(p)) };
+      const latest = latestSnapshot(await planSnapshots(), p);
+      const supersededBy =
+        p.supersededBy ?? (latest?.id !== p.id ? latest?.id : undefined);
+      return {
+        ...p,
+        ...(supersededBy
+          ? {
+              state: "superseded",
+              previousState: p.previousState ?? p.state,
+              supersededBy,
+            }
+          : {}),
+        needsReview: !!supersededBy || !(await reviewCurrent(p)),
+      };
     },
   );
   e(
@@ -276,6 +337,7 @@ export function planningRoutes(app: Express) {
     async (req, b) =>
       transaction(async (tx) => {
         const p = await record(req.params.id, "plan", tx);
+        await assertLatestPlan(p, tx);
         checkRevision(p, b.revision);
         assert(
           await reviewCurrent(p, tx),
@@ -315,6 +377,7 @@ export function planningRoutes(app: Express) {
           include: { lines: true },
         });
         if (existing) return existing;
+        await assertLatestPlan(p, tx);
         checkRevision(p, b.revision);
         assert(
           p.state === "approved" && (await reviewCurrent(p, tx)),
@@ -380,11 +443,10 @@ export function planningRoutes(app: Express) {
         where: { householdId_month: { householdId: h.id, month: selected } },
       });
       const inv = await inventory();
-      const plans = await db.savedRecord.findMany({
-        where: { kind: "plan" },
-        orderBy: { createdAt: "desc" },
-        take: 3,
-      });
+      const snapshots = await planSnapshots();
+      const plans = snapshots
+        .filter((p: any) => latestSnapshot(snapshots, p)?.id === p.id)
+        .slice(0, 3);
       return {
         household: h,
         month: selected,
@@ -401,7 +463,7 @@ export function planningRoutes(app: Express) {
             (x: any) => x.status === "expired" && D(x.quantity).gt(0),
           ),
         ),
-        plans: plans.map(unpack),
+        plans,
         dataNotice:
           "Sample records are fictional. Imported prices are observations, not guaranteed checkout prices.",
       };

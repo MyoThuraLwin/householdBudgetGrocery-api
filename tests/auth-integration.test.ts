@@ -272,6 +272,30 @@ test(
             404,
           );
           await call(
+            `/budgets/${budgetB.id}/reuse-expenses`,
+            "POST",
+            {
+              revision: budgetB.revision,
+              sourceBudgetId: budgetA.id,
+              sourceRevision: budgetA.revision,
+              commitmentIds: [commitment.id],
+            },
+            ben,
+            404,
+          );
+          await call(
+            `/budgets/${budgetA.id}/reuse-expenses`,
+            "POST",
+            {
+              revision: budgetA.revision,
+              sourceBudgetId: budgetB.id,
+              sourceRevision: budgetB.revision,
+              commitmentIds: [commitment.id],
+            },
+            ben,
+            404,
+          );
+          await call(
             `/commitments/${commitment.id}/transactions`,
             "POST",
             {

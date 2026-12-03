@@ -1149,7 +1149,7 @@
     },
     "/api/v1/budgets/{id}": {
       "get": {
-        "summary": "Budget with commitments and transactions",
+        "summary": "Budget with expenses and payments",
         "security": [
           {
             "BearerAuth": []
@@ -1365,6 +1365,116 @@
         }
       }
     },
+    "/api/v1/budgets/{id}/reuse-expenses": {
+      "post": {
+        "summary": "Reuse selected expenses from a previous monthly budget",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "operationId": "post_budgets__id_reuse_expenses",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                  "revision": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "sourceBudgetId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  "sourceRevision": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "commitmentIds": {
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 100
+                    }
+                  }
+                },
+                "required": [
+                  "revision",
+                  "sourceBudgetId",
+                  "sourceRevision",
+                  "commitmentIds"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "commitments",
+                    "summary"
+                  ],
+                  "properties": {
+                    "commitments": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Commitment"
+                      }
+                    },
+                    "summary": {
+                      "$ref": "#/components/schemas/Summary"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required or session revoked"
+          },
+          "403": {
+            "description": "Administrator access or trusted origin required"
+          },
+          "409": {
+            "description": "Revision, state or idempotency conflict"
+          },
+          "422": {
+            "description": "Validation failed"
+          },
+          "429": {
+            "description": "Authentication rate limit reached"
+          },
+          "503": {
+            "description": "Database or optional AI unavailable"
+          }
+        }
+      }
+    },
     "/api/v1/budgets/{id}/commitments": {
       "post": {
         "summary": "Add a planned expense",
@@ -1485,7 +1595,7 @@
     },
     "/api/v1/commitments/{id}": {
       "patch": {
-        "summary": "Update commitment and outstanding reserve",
+        "summary": "Update expense and unpaid amount",
         "security": [
           {
             "BearerAuth": []
@@ -1615,7 +1725,7 @@
         }
       },
       "delete": {
-        "summary": "Remove a commitment without actual transactions",
+        "summary": "Remove an expense without recorded payments",
         "security": [
           {
             "BearerAuth": []
@@ -1685,7 +1795,7 @@
     },
     "/api/v1/commitments/{id}/transactions": {
       "post": {
-        "summary": "Record actual cost and remaining commitment",
+        "summary": "Record actual payment and unpaid expense amount",
         "security": [
           {
             "BearerAuth": []
@@ -1784,7 +1894,7 @@
     },
     "/api/v1/expense-transactions/{id}": {
       "patch": {
-        "summary": "Correct actual cost and review remaining reserve",
+        "summary": "Correct actual payment and review unpaid expense amount",
         "security": [
           {
             "BearerAuth": []
@@ -1887,7 +1997,7 @@
         }
       },
       "delete": {
-        "summary": "Correct actual cost and review remaining reserve",
+        "summary": "Correct actual payment and review unpaid expense amount",
         "security": [
           {
             "BearerAuth": []
@@ -6139,7 +6249,8 @@
             "type": "string"
           },
           "outstanding": {
-            "type": "string"
+            "type": "string",
+            "description": "Unpaid expenses for the month, separate from the budget reserve."
           },
           "grocerySpending": {
             "type": "string"
@@ -6565,7 +6676,7 @@
                 },
                 "outstanding": {
                   "type": "string",
-                  "description": "Remaining monthly reserve; never a weekly amount."
+                  "description": "Unpaid monthly expense amount, separate from the budget reserve; never a weekly amount."
                 },
                 "recurring": {
                   "type": "boolean"
@@ -6686,7 +6797,7 @@
           },
           "outstanding": {
             "type": "string",
-            "description": "Remaining monthly reserve; never a weekly amount."
+            "description": "Unpaid monthly expense amount, separate from the budget reserve; never a weekly amount."
           },
           "recurring": {
             "type": "boolean"

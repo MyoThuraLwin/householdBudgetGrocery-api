@@ -45,6 +45,19 @@ export const units = {
   each: { family: "count", scale: "1", base: "each" },
 } as const;
 export type Unit = keyof typeof units;
+export function compatibleCategoryAndUnit(
+  category: string,
+  unit: string,
+  productCategory: string,
+  productUnit: string,
+) {
+  const family = units[unit as Unit]?.family;
+  return (
+    !!family &&
+    normalise(category) === normalise(productCategory) &&
+    units[productUnit as Unit]?.family === family
+  );
+}
 export function convert(value: Decimal.Value, from: string, to: string) {
   const a = units[from as Unit],
     b = units[to as Unit];
@@ -150,6 +163,7 @@ export interface Candidate {
   storeId: string;
   storeName: string;
   name: string;
+  brand?: string;
   category: string;
   unit: string;
   quantity: string;
@@ -188,15 +202,23 @@ export function evaluate(
   if (storeIds.length > maxStores)
     warnings.push("Maximum store count exceeded");
   const stores = storeIds.map((storeId) => {
+    const storeName = allocations.find((c) => c.storeId === storeId)!.storeName;
     const subtotal = sum(
       allocations.filter((c) => c.storeId === storeId).map((c) => c.cost),
     );
     const rule = rules.find((r) => r.storeId === storeId);
-    if (!rule) warnings.push(`Missing fulfilment rule for ${storeId}`);
+    if (!rule)
+      warnings.push(
+        `${storeName}: fulfilment costs have not been set for the selected mode. Set them in Store costs and recalculate.`,
+      );
     if (rule && subtotal.lt(rule.minimum))
-      warnings.push(`Minimum order not reached at ${storeId}`);
+      warnings.push(
+        `${storeName}: item subtotal NZ$${money(subtotal)} is below the minimum order of NZ$${money(rule.minimum)} (NZ$${money(D(rule.minimum).minus(subtotal))} short).`,
+      );
     if (rule?.mode === "delivery" && rule.delivery === null)
-      warnings.push(`Unknown delivery fee at ${storeId}`);
+      warnings.push(
+        `${storeName}: delivery charge is unknown. Set it in Store costs and recalculate.`,
+      );
     const delivery =
       rule?.mode === "delivery" &&
       !(rule.freeThreshold !== null && subtotal.gte(rule.freeThreshold))
@@ -205,7 +227,7 @@ export function evaluate(
     const travel = D(rule?.travel ?? 0);
     return {
       storeId,
-      name: allocations.find((c) => c.storeId === storeId)!.storeName,
+      name: storeName,
       subtotal: money(subtotal),
       delivery: money(delivery),
       travel: money(travel),

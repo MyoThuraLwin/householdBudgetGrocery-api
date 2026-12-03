@@ -104,6 +104,7 @@ export async function candidatesFor(
           storeId: l.storeId,
           storeName: l.store.name,
           name: l.product.name,
+          brand: l.product.brand,
           category: l.product.category,
           quantity: i.quantity.toString(),
           unit: i.unit,

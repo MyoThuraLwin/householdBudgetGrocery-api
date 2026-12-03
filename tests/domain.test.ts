@@ -192,6 +192,41 @@ test("minimum orders store limits and missing coverage mark plans infeasible", (
     ["j"],
   );
 });
+test("item-by-item cheapest explains minimum shortfalls while a feasible allocation is still found", () => {
+  const storeA = "42e35721-09ae-4265-b1cb-888046d95e96";
+  const storeB = "6a6136eb-b3c8-48a6-a998-08a78843bceb";
+  const candidates = [
+    { ...c("i", storeA, "10"), storeName: "Market A" },
+    { ...c("i", storeB, "12"), storeName: "Market B" },
+    { ...c("j", storeA, "12"), storeName: "Market A" },
+    { ...c("j", storeB, "10"), storeName: "Market B" },
+  ];
+  const rules = [r(storeA, "8", "20"), r(storeB, "8", "20")];
+  const result = optimise(
+    ["i", "j"].map((id) => ({ id, priority: "normal" })),
+    candidates,
+    rules,
+    "100",
+    2,
+  );
+  assert.equal(result.itemByItem.feasible, false);
+  assert.equal(result.itemByItem.coverage, "2/2");
+  assert.deepEqual(result.itemByItem.warnings, [
+    "Market A: item subtotal NZ$10.00 is below the minimum order of NZ$20.00 (NZ$10.00 short).",
+    "Market B: item subtotal NZ$10.00 is below the minimum order of NZ$20.00 (NZ$10.00 short).",
+  ]);
+  assert.equal(result.best?.feasible, true);
+  assert.equal(result.best?.total, "30.00");
+  const atMinimum = evaluate(
+    [{ ...c("i", storeA, "20"), storeName: "Market A" }],
+    rules,
+    "100",
+    2,
+    ["i"],
+  );
+  assert.equal(atMinimum.feasible, true);
+  assert.deepEqual(atMinimum.warnings, []);
+});
 test("small optimiser results agree with independent exhaustive assignments", () => {
   const cs = [
     c("i", "A", "2"),

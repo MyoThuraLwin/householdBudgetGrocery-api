@@ -322,6 +322,173 @@ test(
         },
       );
       await t.test(
+        "reuse expenses copies only selected plans and recalculates the destination month atomically",
+        async () => {
+          let target: any;
+          let weekly: any;
+          try {
+            let destination = "";
+            for (
+              let year = Number(month.slice(0, 4)) + 1;
+              year < 2300;
+              year++
+            ) {
+              const candidate = `${year}-02`;
+              if (
+                !(await db.budgetMonth.findUnique({
+                  where: {
+                    householdId_month: { householdId: h.id, month: candidate },
+                  },
+                }))
+              ) {
+                destination = candidate;
+                break;
+              }
+            }
+            assert.ok(destination);
+            target = await call("/budgets", "POST", {
+              month: destination,
+              funds: "1000.25",
+              reserve: "10.25",
+            });
+            const sourceBefore = await call(`/budgets/${budgetId}`);
+            weekly = await call(`/budgets/${budgetId}/commitments`, "POST", {
+              revision: sourceBefore.revision,
+              category: "transport",
+              subcategory: "bus",
+              description: name + "-reuse",
+              inputAmount: "70",
+              frequency: "weekly",
+              recurring: false,
+            });
+            const source = await call(`/budgets/${budgetId}`);
+            const monthly = source.commitments.find(
+              (c: any) => c.category === "electricity",
+            );
+            const payload = {
+              revision: target.revision,
+              sourceBudgetId: budgetId,
+              sourceRevision: source.revision,
+              commitmentIds: [monthly.id, weekly.id],
+            };
+            await call(
+              `/budgets/${target.id}/reuse-expenses`,
+              "POST",
+              { ...payload, commitmentIds: [] },
+              undefined,
+              422,
+            );
+            await call(
+              `/budgets/${target.id}/reuse-expenses`,
+              "POST",
+              { ...payload, commitmentIds: [weekly.id, weekly.id] },
+              undefined,
+              422,
+            );
+            await call(
+              `/budgets/${target.id}/reuse-expenses`,
+              "POST",
+              { ...payload, commitmentIds: [weekly.id, randomUUID()] },
+              undefined,
+              404,
+            );
+            await call(
+              `/budgets/${target.id}/reuse-expenses`,
+              "POST",
+              { ...payload, sourceRevision: sourceBefore.revision },
+              undefined,
+              409,
+            );
+            await call(
+              `/budgets/${target.id}/reuse-expenses`,
+              "POST",
+              {
+                ...payload,
+                sourceBudgetId: target.id,
+                sourceRevision: target.revision,
+              },
+              undefined,
+              422,
+            );
+            assert.equal(
+              (await call(`/budgets/${target.id}`)).commitments.length,
+              0,
+            );
+            const result = await call(
+              `/budgets/${target.id}/reuse-expenses`,
+              "POST",
+              payload,
+            );
+            assert.equal(result.commitments.length, 2);
+            const copied = await call(`/budgets/${target.id}`);
+            const days = new Date(
+              Number(destination.slice(0, 4)),
+              2,
+              0,
+            ).getDate();
+            const rent = copied.commitments.find(
+              (c: any) => c.frequency === "weekly",
+            );
+            assert.equal(rent.inputAmount, "70");
+            assert.equal(Number(rent.planned), days * 10);
+            assert.equal(rent.subcategory, "bus");
+            assert.equal(rent.recurring, false);
+            for (const c of copied.commitments) {
+              assert.equal(c.settlement, "unpaid");
+              assert.equal(c.outstanding, c.planned);
+              assert.equal(c.transactions.length, 0);
+              assert.equal(c.actualTotal, "0.00");
+            }
+            assert.equal(
+              result.summary.remaining,
+              (990 - 200 - days * 10).toFixed(2),
+            );
+            const unchangedSource = await call(`/budgets/${budgetId}`);
+            assert.equal(unchangedSource.revision, source.revision);
+            assert.equal(
+              unchangedSource.commitments.find((c: any) => c.id === monthly.id)
+                .actualTotal,
+              "80.00",
+            );
+            await call(
+              `/budgets/${target.id}/reuse-expenses`,
+              "POST",
+              payload,
+              undefined,
+              409,
+            );
+            await call(
+              `/budgets/${budgetId}/reuse-expenses`,
+              "POST",
+              {
+                revision: source.revision,
+                sourceBudgetId: target.id,
+                sourceRevision: copied.revision,
+                commitmentIds: [rent.id],
+              },
+              undefined,
+              422,
+            );
+          } finally {
+            if (target) {
+              await db.expenseCommitment.deleteMany({
+                where: { budgetId: target.id },
+              });
+              await db.budgetMonth.delete({ where: { id: target.id } });
+            }
+            if (weekly) {
+              const source = await call(`/budgets/${budgetId}`);
+              const current = source.commitments.find(
+                (c: any) => c.id === weekly.id,
+              );
+              await call(`/commitments/${weekly.id}`, "DELETE", {
+                revision: current.revision,
+              });
+            }
+          }
+        },
+      );
+      await t.test(
         "stock generation detects changed inventory and preserves list edits",
         async () => {
           const i = await call("/inventory/items", "POST", {
@@ -698,12 +865,37 @@ test(
             meals: [],
             alternatives: [],
           };
-          const mock = createServer((req, res) => {
-            req.resume();
+          const outputs: any[] = [];
+          const received: any[] = [];
+          let providerStatus = 200;
+          const mock = createServer(async (req, res) => {
+            const chunks = [];
+            for await (const chunk of req) chunks.push(chunk);
+            received.push(JSON.parse(Buffer.concat(chunks).toString()));
+            if (providerStatus !== 200) {
+              res.statusCode = providerStatus;
+              res.setHeader("Content-Type", "application/json");
+              res.setHeader("Retry-After", "15");
+              res.end(
+                JSON.stringify({
+                  error: {
+                    code: "rate_limit_exceeded",
+                    message: "private-provider-content",
+                  },
+                }),
+              );
+              return;
+            }
             res.setHeader("Content-Type", "application/json");
             res.end(
               JSON.stringify({
-                choices: [{ message: { content: JSON.stringify(output) } }],
+                choices: [
+                  {
+                    message: {
+                      content: JSON.stringify(outputs.shift() ?? output),
+                    },
+                  },
+                ],
               }),
             );
           });
@@ -732,6 +924,33 @@ test(
               action: "spending",
               budgetId,
             });
+            received.length = 0;
+            outputs.push(
+              {
+                ...output,
+                explanation: "For December 2026, review your expenses.",
+              },
+              {
+                ...output,
+                explanation:
+                  "Your protected reserve is separate from unpaid expenses.",
+              },
+            );
+            const corrected = await call("/assistant/requests", "POST", {
+              action: "spending",
+              budgetId,
+              listId,
+            });
+            assert.equal(corrected.state, "complete");
+            assert.equal(
+              corrected.explanation,
+              "Your protected reserve is separate from unpaid expenses.",
+            );
+            assert.equal(received.length, 2);
+            const spendingContext = JSON.parse(received[0].messages[1].content);
+            assert.deepEqual(spendingContext.list, []);
+            assert.deepEqual(spendingContext.inventory, []);
+            assert.deepEqual(spendingContext.products, []);
             output = { ...output, explanation: "You can spend $99999." };
             await call(
               "/assistant/requests",
@@ -740,6 +959,30 @@ test(
               undefined,
               502,
             );
+            output = {
+              explanation: "Use your available inventory for a simple meal.",
+              meals: [
+                {
+                  name: "Simple meal",
+                  ingredientIds: [itemId],
+                  steps: ["Prepare the ingredients.", "Combine and serve."],
+                  additionalIngredients: [],
+                },
+              ],
+              alternatives: [],
+            };
+            const meal = await call("/assistant/requests", "POST", {
+              action: "meals",
+              budgetId,
+              listId,
+            });
+            assert.equal(meal.state, "complete");
+            assert.equal(
+              meal.meals[0].steps,
+              "Prepare the ingredients.\nCombine and serve.",
+            );
+            const savedMeal = await call(`/assistant/requests/${meal.id}`);
+            assert.equal(savedMeal.meals[0].steps, meal.meals[0].steps);
             output = {
               explanation: "Use available ingredients.",
               meals: [
@@ -758,6 +1001,278 @@ test(
               { action: "meals", budgetId },
               undefined,
               502,
+            );
+            const alternativesList = await call(`/shopping-lists/${listId}`);
+            const matchedItem = alternativesList.items.find(
+              (item: any) => item.productId,
+            );
+            assert.ok(matchedItem);
+            output = {
+              explanation:
+                "Review the available products for this shopping list.",
+              meals: [],
+              alternatives: Array.from({ length: 6 }, () => ({
+                listItemId: matchedItem.id,
+                productId: matchedItem.productId,
+                reason: "Review this available product.",
+              })),
+            };
+            const reviewed = await call("/assistant/requests", "POST", {
+              action: "alternatives",
+              budgetId,
+              listId,
+            });
+            assert.equal(reviewed.state, "complete");
+            // Recommending the same product cannot claim any verified savings.
+            assert.deepEqual(reviewed.alternatives, []);
+            output.alternatives[0].productId = "invented-product";
+            await call(
+              "/assistant/requests",
+              "POST",
+              {
+                action: "alternatives",
+                budgetId,
+                listId,
+              },
+              undefined,
+              502,
+            );
+            // Mixed categories and unit families reproduce cross-item AI pairings.
+            // All fixtures use this test's unique name/store so normal cleanup removes them.
+            const fixtureStore = await db.store.findFirstOrThrow({
+              where: { name, householdId: h.id },
+            });
+            const fixtureSource = await db.dataSource.findFirstOrThrow({
+              where: { name, householdId: h.id },
+            });
+            async function fixtureProduct(
+              category: string,
+              unit: string,
+              packageQuantity: string,
+              price: string,
+              sku: string,
+            ) {
+              const product = await db.product.create({
+                data: {
+                  householdId: h.id,
+                  name,
+                  normalisedName: name.toLowerCase(),
+                  category,
+                },
+              });
+              const listing = await db.storeListing.create({
+                data: {
+                  householdId: h.id,
+                  storeId: fixtureStore.id,
+                  productId: product.id,
+                  sku,
+                  packageQuantity,
+                  unit,
+                },
+              });
+              await db.priceSnapshot.create({
+                data: {
+                  householdId: h.id,
+                  listingId: listing.id,
+                  sourceId: fixtureSource.id,
+                  observedAt: new Date(),
+                  price,
+                  availability: "available",
+                },
+              });
+              return product;
+            }
+            const cheaperMass = await fixtureProduct(
+              "Pantry",
+              "g",
+              "1000",
+              "1",
+              "assistant-mass",
+            );
+            const pantryLiquid = await fixtureProduct(
+              "Pantry",
+              "l",
+              "1",
+              "4",
+              "assistant-liquid",
+            );
+            const dairyLiquid = await fixtureProduct(
+              "Dairy",
+              "l",
+              "1",
+              "5",
+              "assistant-dairy",
+            );
+            async function fixtureListItem(product: any, unit: string) {
+              const current = await call(`/shopping-lists/${listId}`);
+              return call(`/shopping-lists/${listId}/items`, "POST", {
+                revision: current.revision,
+                name,
+                category: product.category,
+                quantity: "1",
+                unit,
+                productId: product.id,
+              });
+            }
+            const liquidItem = await fixtureListItem(pantryLiquid, "l");
+            const dairyItem = await fixtureListItem(dairyLiquid, "l");
+            const beforeReview = await call(`/shopping-lists/${listId}`);
+            for (const [item, product] of [
+              [matchedItem, pantryLiquid],
+              [liquidItem, dairyLiquid],
+            ]) {
+              await call(
+                `/shopping-list-items/${item.id}`,
+                "PATCH",
+                {
+                  revision: beforeReview.revision,
+                  name: item.name,
+                  category: item.category,
+                  quantity: item.quantity,
+                  unit: item.unit,
+                  productId: product.id,
+                },
+                undefined,
+                422,
+              );
+            }
+            output = {
+              explanation:
+                "Review the available products before making substitutions.",
+              meals: [],
+              alternatives: [
+                {
+                  listItemId: matchedItem.id,
+                  productId: pantryLiquid.id,
+                  reason: "Wrong unit family.",
+                },
+                {
+                  listItemId: liquidItem.id,
+                  productId: dairyLiquid.id,
+                  reason: "Wrong category.",
+                },
+                {
+                  listItemId: dairyItem.id,
+                  productId: pantryLiquid.id,
+                  reason: "Wrong category.",
+                },
+                {
+                  listItemId: liquidItem.id,
+                  productId: cheaperMass.id,
+                  reason: "Wrong unit family.",
+                },
+                {
+                  listItemId: matchedItem.id,
+                  productId: cheaperMass.id,
+                  reason: "Compatible package with verified lower basket cost.",
+                },
+              ],
+            };
+            const mixed = await call("/assistant/requests", "POST", {
+              action: "alternatives",
+              budgetId,
+              listId,
+            });
+            assert.equal(mixed.state, "complete");
+            assert.equal(mixed.alternatives.length, 1);
+            assert.equal(mixed.alternatives[0].productId, cheaperMass.id);
+            assert.equal(mixed.alternatives[0].verifiedSaving, "4.00");
+            assert.equal(mixed.alternatives[0].beforeTotal, "16.00");
+            assert.equal(mixed.alternatives[0].afterTotal, "12.00");
+            assert.match(
+              mixed.explanation,
+              /incompatible categories or units were omitted/,
+            );
+            const unchangedList = await call(`/shopping-lists/${listId}`);
+            assert.equal(unchangedList.revision, beforeReview.revision);
+            assert.deepEqual(unchangedList.items, beforeReview.items);
+            const mixedContext = JSON.parse(
+              received.at(-1).messages[1].content,
+            );
+            const allowedMass = mixedContext.list.find(
+              (item: any) => item.id === matchedItem.id,
+            ).compatibleProductIds;
+            assert(allowedMass.includes(cheaperMass.id));
+            assert(!allowedMass.includes(pantryLiquid.id));
+            assert(!allowedMass.includes(dairyLiquid.id));
+            output.alternatives.pop();
+            const none = await call("/assistant/requests", "POST", {
+              action: "alternatives",
+              budgetId,
+              listId,
+            });
+            assert.equal(none.state, "complete");
+            assert.deepEqual(none.alternatives, []);
+            assert.match(
+              none.explanation,
+              /No compatible product alternatives with verified basket savings/,
+            );
+            await call(
+              `/assistant/suggestions/${mixed.id}/apply`,
+              "POST",
+              {
+                revision: mixed.revision,
+                listRevision: beforeReview.revision,
+                alternativeIndex: 0,
+              },
+              randomUUID(),
+            );
+            const appliedList = await call(`/shopping-lists/${listId}`);
+            assert.equal(
+              appliedList.items.find((item: any) => item.id === matchedItem.id)
+                .productId,
+              cheaperMass.id,
+            );
+            assert.equal(
+              appliedList.items.find((item: any) => item.id === liquidItem.id)
+                .productId,
+              pantryLiquid.id,
+            );
+            providerStatus = 429;
+            const limited = await call(
+              "/assistant/requests",
+              "POST",
+              {
+                action: "alternatives",
+                budgetId,
+                listId,
+              },
+              undefined,
+              429,
+            );
+            assert.match(
+              limited.error.message,
+              /usage limit reached.*Try again in 15 seconds/,
+            );
+            assert.equal(limited.error.details.providerStatus, 429);
+            assert(
+              !JSON.stringify(limited).includes("private-provider-content"),
+            );
+            const sent = JSON.parse(received.at(-1).messages[1].content);
+            assert.deepEqual(Object.keys(sent.budget), ["remaining"]);
+            assert.deepEqual(sent.reports, []);
+            assert(
+              sent.list.every(
+                (item: any) => !Object.hasOwn(item, "householdId"),
+              ),
+            );
+            const failed = await db.savedRecord.findFirstOrThrow({
+              where: { kind: "assistant", payload: { contains: budgetId } },
+              orderBy: { createdAt: "desc" },
+            });
+            assert.equal(
+              JSON.parse(failed.payload).providerFailure.providerStatus,
+              429,
+            );
+            await call(
+              "/assistant/requests",
+              "POST",
+              {
+                action: "alternatives",
+                budgetId,
+              },
+              undefined,
+              422,
             );
           } finally {
             for (const [name, value] of Object.entries(old)) {

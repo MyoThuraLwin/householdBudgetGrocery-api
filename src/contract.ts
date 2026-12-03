@@ -13,7 +13,9 @@ const Summary = z.object({
   reserve: text,
   planned: text,
   actual: text,
-  outstanding: text,
+  outstanding: text.describe(
+    "Unpaid expenses for the month, separate from the budget reserve.",
+  ),
   grocerySpending: text,
   plannedGroceryLimit: text,
   adjustedGroceryLimit: text,
@@ -105,7 +107,7 @@ const Commitment = z.looseObject({
     "Monthly planned amount, including calendar-day conversion for weekly input.",
   ),
   outstanding: text.describe(
-    "Remaining monthly reserve; never a weekly amount.",
+    "Unpaid monthly expense amount, separate from the budget reserve; never a weekly amount.",
   ),
   recurring: z.boolean(),
   settlement: z.enum(["unpaid", "partial", "settled"]),
@@ -190,6 +192,18 @@ export function openapi() {
       (r.method === "patch" && r.path === "/commitments/:id")
     )
       responseSchema = { $ref: "#/components/schemas/Commitment" };
+    if (r.method === "post" && r.path === "/budgets/:id/reuse-expenses")
+      responseSchema = {
+        type: "object",
+        required: ["commitments", "summary"],
+        properties: {
+          commitments: {
+            type: "array",
+            items: { $ref: "#/components/schemas/Commitment" },
+          },
+          summary: { $ref: "#/components/schemas/Summary" },
+        },
+      };
     for (const [p, schema] of [
       ["/budgets", "Budget"],
       ["/inventory/items", "Inventory"],

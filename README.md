@@ -60,9 +60,15 @@ npm start
 
 `test:sql` requires access to the configured database and seeded household, creates uniquely named test records and removes only those records. Live model calls are not needed; AI validation tests use a local mock endpoint.
 
+`test:sql` discovers all TypeScript test files, including shopping-plan history scenarios. Assistant model tests use injected mock responses and verify bounded retries, structured-output validation and sanitized provider errors.
+
 `npm run contract` exports `openapi.json`. The running API also serves `/api/v1/openapi.json`. Request schemas and paths are generated from the same registration used by Express. Core response models are defined in `src/contract.ts`; some detailed result responses are intentionally open schemas in this prototype.
 
 ## Limits
+
+`POST /budgets/:id/reuse-expenses` copies selected expenses from an earlier budget in the same household. Both budget revisions must match; weekly plans are recalculated for the target month and copied expenses start unpaid with no copied payments. The target's budget reserve is preserved.
+
+New shopping calculations supersede earlier plans for the same list and budget while retaining their saved results and approval history. Only the latest calculation can be approved or create a new purchase draft. Existing drafts and purchases remain accessible through their original plans.
 
 Price-import templates are available as CSV or JSON and contain ten fictional prices across two example supermarkets. Register a data source first; passing its name as the template endpoint's `source` query parameter fills the matching name into each row.
 

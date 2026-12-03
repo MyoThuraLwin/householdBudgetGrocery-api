@@ -3,7 +3,7 @@ import type { Express } from "express";
 import { z } from "zod";
 import { db, transaction } from "./db.js";
 import { endpoint, assert, exists, checkRevision, paging } from "./http.js";
-import { amount, month, category, date, revision } from "./validation.js";
+import { amount, month, category, date, revision, id } from "./validation.js";
 import { budgetSummary, D, money, sum, monthlyExpense } from "./domain.js";
 
 export async function household(tx: any = db) {
@@ -120,7 +120,7 @@ export function budgetRoutes(app: Express) {
   e(
     "get",
     "/budgets/:id",
-    "Budget with commitments and transactions",
+    "Budget with expenses and payments",
     undefined,
     async (req) => getBudget(req.params.id),
   );
@@ -188,6 +188,64 @@ export function budgetRoutes(app: Express) {
   }
   e(
     "post",
+    "/budgets/:id/reuse-expenses",
+    "Reuse selected expenses from a previous monthly budget",
+    z.object({
+      revision,
+      sourceBudgetId: id,
+      sourceRevision: revision,
+      commitmentIds: z.array(id).min(1).max(100),
+    }),
+    async (req, b) =>
+      transaction(async (tx) => {
+        const target = await getBudget(req.params.id, tx);
+        const source = await getBudget(b.sourceBudgetId, tx);
+        checkRevision(target, b.revision);
+        checkRevision(source, b.sourceRevision);
+        assert(
+          source.month < target.month,
+          "Choose a budget from a previous month.",
+        );
+        assert(
+          new Set(b.commitmentIds).size === b.commitmentIds.length,
+          "Choose each expense only once.",
+        );
+        const selected = b.commitmentIds.map((commitmentId: string) =>
+          exists<any>(
+            source.commitments.find((c: any) => c.id === commitmentId),
+            "Previous expense",
+          ),
+        );
+        const commitments = [];
+        for (const c of selected) {
+          const calculated = plannedExpense(
+            {
+              frequency: c.frequency,
+              inputAmount: money(c.inputAmount ?? c.planned),
+            },
+            target.month,
+          );
+          commitments.push(
+            await tx.expenseCommitment.create({
+              data: {
+                budgetId: target.id,
+                category: c.category,
+                subcategory: c.subcategory,
+                description: c.description,
+                recurring: c.recurring,
+                ...calculated,
+                outstanding: calculated.planned,
+                settlement: "unpaid",
+              },
+            }),
+          );
+        }
+        await touchBudget(target.id, tx);
+        return { commitments, summary: await summary(target.id, tx) };
+      }),
+  );
+  e(
+    "post",
     "/budgets/:id/commitments",
     "Add a planned expense",
     commitmentSchema.extend({ revision }),
@@ -212,7 +270,7 @@ export function budgetRoutes(app: Express) {
   e(
     "patch",
     "/commitments/:id",
-    "Update commitment and outstanding reserve",
+    "Update expense and unpaid amount",
     commitmentSchema.extend({
       revision,
       outstanding: amount,
@@ -229,7 +287,7 @@ export function budgetRoutes(app: Express) {
         checkRevision(c, b.revision);
         assert(
           b.settlement !== "settled" || D(b.outstanding).eq(0),
-          "Settled commitments cannot retain an outstanding amount.",
+          "Settled expenses must have zero unpaid amount.",
         );
         const r = await tx.expenseCommitment.update({
           where: { id: c.id },
@@ -246,7 +304,7 @@ export function budgetRoutes(app: Express) {
   e(
     "delete",
     "/commitments/:id",
-    "Remove a commitment without actual transactions",
+    "Remove an expense without recorded payments",
     z.object({ revision }),
     async (req, b) =>
       transaction(async (tx) => {
@@ -259,7 +317,7 @@ export function budgetRoutes(app: Express) {
         checkRevision(c, b.revision);
         assert(
           !c.transactions.length,
-          "Resolve existing transactions before deleting this commitment.",
+          "Resolve existing payments before deleting this expense.",
           409,
         );
         await tx.expenseCommitment.delete({ where: { id: c.id } });
@@ -277,7 +335,7 @@ export function budgetRoutes(app: Express) {
   e(
     "post",
     "/commitments/:id/transactions",
-    "Record actual cost and remaining commitment",
+    "Record actual payment and unpaid expense amount",
     actualSchema,
     async (req, b) =>
       transaction(async (tx) => {
@@ -294,7 +352,7 @@ export function budgetRoutes(app: Express) {
         );
         assert(
           b.settlement !== "settled" || D(b.outstanding).eq(0),
-          "Settled commitments must have zero outstanding.",
+          "Settled expenses must have zero unpaid amount.",
         );
         const r = await tx.expenseTransaction.create({
           data: {
@@ -320,7 +378,7 @@ export function budgetRoutes(app: Express) {
     e(
       method,
       "/expense-transactions/:id",
-      "Correct actual cost and review remaining reserve",
+      "Correct actual payment and review unpaid expense amount",
       actualSchema.extend({ commitmentRevision: revision }),
       async (req, b) =>
         transaction(async (tx) => {
@@ -338,7 +396,7 @@ export function budgetRoutes(app: Express) {
           );
           assert(
             b.settlement !== "settled" || D(b.outstanding).eq(0),
-            "Settled commitments must have zero outstanding.",
+            "Settled expenses must have zero unpaid amount.",
           );
           if (method === "delete")
             await tx.expenseTransaction.delete({ where: { id: t.id } });
