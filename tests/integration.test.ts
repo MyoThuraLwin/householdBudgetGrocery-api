@@ -868,10 +868,25 @@ test(
           const outputs: any[] = [];
           const received: any[] = [];
           let providerStatus = 200;
+          let jsonFailuresRemaining = 0;
           const mock = createServer(async (req, res) => {
             const chunks = [];
             for await (const chunk of req) chunks.push(chunk);
             received.push(JSON.parse(Buffer.concat(chunks).toString()));
+            if (jsonFailuresRemaining > 0) {
+              jsonFailuresRemaining--;
+              res.statusCode = 400;
+              res.setHeader("Content-Type", "application/json");
+              res.end(
+                JSON.stringify({
+                  error: {
+                    code: "json_validate_failed",
+                    failed_generation: "private-generated-content",
+                  },
+                }),
+              );
+              return;
+            }
             if (providerStatus !== 200) {
               res.statusCode = providerStatus;
               res.setHeader("Content-Type", "application/json");
@@ -1168,12 +1183,15 @@ test(
                 },
               ],
             };
+            jsonFailuresRemaining = 1;
+            const callsBeforeRecovery = received.length;
             const mixed = await call("/assistant/requests", "POST", {
               action: "alternatives",
               budgetId,
               listId,
             });
             assert.equal(mixed.state, "complete");
+            assert.equal(received.length - callsBeforeRecovery, 2);
             assert.equal(mixed.alternatives.length, 1);
             assert.equal(mixed.alternatives[0].productId, cheaperMass.id);
             assert.equal(mixed.alternatives[0].verifiedSaving, "4.00");

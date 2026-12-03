@@ -114,6 +114,125 @@ test("provider errors do not consume another attempt", async () => {
   assert.equal(calls, 1);
 });
 
+test("supported Groq models use a closed strict schema while other providers retain JSON mode", async () => {
+  for (const configuration of [
+    {
+      url: "https://api.groq.com/openai/v1",
+      model: "openai/gpt-oss-20b",
+      strict: true,
+    },
+    {
+      url: "https://api.groq.com/openai/v1/",
+      model: "openai/gpt-oss-120b",
+      strict: true,
+    },
+    {
+      url: "https://api.groq.com/openai/v1",
+      model: "other-model",
+      strict: false,
+    },
+    { url: "http://model.test/v1", model: "openai/gpt-oss-20b", strict: false },
+  ]) {
+    const mock = provider("Review your supplied records.");
+    await requestAssistantOutput(context, [], {
+      env: {
+        ...env,
+        AI_BASE_URL: configuration.url,
+        AI_MODEL: configuration.model,
+      },
+      fetch: mock.fetch,
+    });
+    const format = mock.calls[0].body.response_format;
+    assert.equal(
+      format.type,
+      configuration.strict ? "json_schema" : "json_object",
+    );
+    if (configuration.strict) {
+      assert.equal(format.json_schema.strict, true);
+      for (const object of [
+        format.json_schema.schema,
+        format.json_schema.schema.properties.meals.items,
+        format.json_schema.schema.properties.alternatives.items,
+      ]) {
+        assert.equal(object.additionalProperties, false);
+        assert.deepEqual(
+          [...object.required].sort(),
+          Object.keys(object.properties).sort(),
+        );
+      }
+      assert.equal(
+        format.json_schema.schema.properties.meals.items.properties.steps.type,
+        "string",
+      );
+    }
+  }
+});
+
+test("a provider JSON-generation failure is retried once without echoing rejected content", async () => {
+  const mock = provider("Review the compatible alternatives.");
+  const requests: RequestInit[] = [];
+  const fetch: typeof globalThis.fetch = async (url, init) => {
+    requests.push(init!);
+    if (requests.length === 1)
+      return Response.json(
+        {
+          error: {
+            code: "json_validate_failed",
+            message: "private-provider-content",
+            failed_generation: "private-generated-content",
+          },
+        },
+        { status: 400 },
+      );
+    return mock.fetch(url, init);
+  };
+  const result = await requestAssistantOutput({ action: "alternatives" }, [], {
+    env,
+    fetch,
+  });
+  assert.equal(result.explanation, "Review the compatible alternatives.");
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].signal, requests[1].signal);
+  assert.match(
+    JSON.parse(String(requests[1].body)).messages.at(-1).content,
+    /validate the generated JSON/,
+  );
+  assert(!String(requests[1].body).includes("private-"));
+});
+
+test("repeated JSON-generation errors stop at the shared attempt limit", async () => {
+  let calls = 0;
+  const fetch: typeof globalThis.fetch = async () => {
+    calls++;
+    return Response.json(
+      { error: { code: "json_validate_failed" } },
+      { status: 400 },
+    );
+  };
+  await assert.rejects(
+    requestAssistantOutput(context, [], { env, fetch }),
+    (error: any) =>
+      error.status === 502 &&
+      error.details.providerCode === "json_validate_failed",
+  );
+  assert.equal(calls, 2);
+});
+
+test("configuration errors and rate limits are not retried as JSON failures", async () => {
+  for (const status of [400, 401, 429]) {
+    let calls = 0;
+    const fetch: typeof globalThis.fetch = async () => {
+      calls++;
+      return Response.json(
+        { error: { code: "invalid_request_error" } },
+        { status },
+      );
+    };
+    await assert.rejects(requestAssistantOutput(context, [], { env, fetch }));
+    assert.equal(calls, 1);
+  }
+});
+
 test("provider failures distinguish limits, credentials, size, format and outages without exposing raw data", async () => {
   for (const scenario of [
     {

@@ -63,13 +63,38 @@ async function providerFailure(response: Response) {
   );
 }
 
-const modelOutput = z.object({
-  explanation: z.string().min(1).max(4000),
+// A provider schema describes the wire structure; local validation below adds
+// length limits, normalization and grounding independently of provider support.
+const outputStructure = z.object({
+  explanation: z.string(),
+  meals: z.array(
+    z.object({
+      name: z.string(),
+      ingredientIds: z.array(z.string()),
+      steps: z.string(),
+      additionalIngredients: z.array(z.string()),
+    }),
+  ),
+  alternatives: z.array(
+    z.object({
+      listItemId: z.string(),
+      productId: z.string(),
+      reason: z.string(),
+    }),
+  ),
+});
+const responseSchema = z.toJSONSchema(outputStructure);
+const jsonFailureCodes = new Set([
+  "json_validate_failed",
+  "json_validation_failed",
+]);
+
+const modelOutput = outputStructure.extend({
+  explanation: outputStructure.shape.explanation.min(1).max(4000),
   meals: z
     .array(
-      z.object({
-        name: z.string().max(160),
-        ingredientIds: z.array(z.string()),
+      outputStructure.shape.meals.element.extend({
+        name: outputStructure.shape.meals.element.shape.name.max(160),
         steps: z
           .union([
             z.string(),
@@ -86,10 +111,9 @@ const modelOutput = z.object({
     .transform((meals) => meals.slice(0, 5)),
   alternatives: z
     .array(
-      z.object({
-        listItemId: z.string(),
-        productId: z.string(),
-        reason: z.string().max(500),
+      outputStructure.shape.alternatives.element.extend({
+        reason:
+          outputStructure.shape.alternatives.element.shape.reason.max(500),
       }),
     )
     // A model may exceed the requested count; keep five validated proposals.
@@ -106,6 +130,13 @@ export async function requestAssistantOutput(
 ) {
   const env = options.env ?? process.env;
   const request = options.fetch ?? fetch;
+  const baseUrl = (env.AI_BASE_URL ?? "https://api.openai.com/v1").replace(
+    /\/+$/,
+    "",
+  );
+  const strictOutput =
+    new URL(baseUrl).hostname === "api.groq.com" &&
+    ["openai/gpt-oss-20b", "openai/gpt-oss-120b"].includes(env.AI_MODEL ?? "");
   const verified = new Set(verifiedValues.map((value) => D(value).toString()));
   // Both attempts share the original request deadline.
   const signal = AbortSignal.timeout(30000);
@@ -118,25 +149,46 @@ export async function requestAssistantOutput(
     { role: "user", content: JSON.stringify(context) },
   ];
   for (let attempt = 0; attempt < 2; attempt++) {
-    const response = await request(
-      (env.AI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/$/, "") +
-        "/chat/completions",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${env.AI_API_KEY}`,
-        },
-        signal,
-        body: JSON.stringify({
-          model: env.AI_MODEL,
-          temperature: 0.2,
-          response_format: { type: "json_object" },
-          messages,
-        }),
+    const response = await request(baseUrl + "/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${env.AI_API_KEY}`,
       },
-    );
-    if (!response.ok) throw await providerFailure(response);
+      signal,
+      body: JSON.stringify({
+        model: env.AI_MODEL,
+        temperature: 0.2,
+        response_format: strictOutput
+          ? {
+              type: "json_schema",
+              json_schema: {
+                name: "household_assistant",
+                strict: true,
+                schema: responseSchema,
+              },
+            }
+          : { type: "json_object" },
+        messages,
+      }),
+    });
+    if (!response.ok) {
+      const error = await providerFailure(response);
+      const details = error.details as { providerCode?: string };
+      if (
+        attempt === 0 &&
+        [400, 422].includes(response.status) &&
+        jsonFailureCodes.has(details.providerCode ?? "")
+      ) {
+        messages.push({
+          role: "user",
+          content:
+            'The provider could not validate the generated JSON. Return only a JSON object with exactly explanation, meals and alternatives. Use double-quoted property names and strings. Use a single string for meal steps. Return at most five suggestions. If there are no suitable suggestions, return {"explanation":"No suitable suggestions were found.","meals":[],"alternatives":[]}. Do not include Markdown, commentary outside the JSON, or numerical claims in the explanation.',
+        });
+        continue;
+      }
+      throw error;
+    }
     const raw: any = await response.json();
     const parsed = modelOutput.parse(
       JSON.parse(raw.choices?.[0]?.message?.content ?? "{}"),
